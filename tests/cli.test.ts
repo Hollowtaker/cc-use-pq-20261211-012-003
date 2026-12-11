@@ -97,3 +97,44 @@ test("CLI runs destination handover and then checks a matching acknowledgment", 
   assert.equal(accepted.complete, true);
   assert.equal(accepted.acknowledgedUnits, 60);
 });
+
+test("CLI carries a takeover through pack and offline open with both device coordinates", async t => {
+  const { path, run } = await workspace(t);
+  const { wrap } = await import("../src/capsule/layout.js");
+  const { encode } = await import("../src/capsule/payload.js");
+  const oldRows = [
+    { slot: "recipe", revision: 9, family: 5, phases: [4, 6, 8], limit: 99 },
+    { slot: "step", phase: 4, sequence: 1, start: 100, finish: 102, area: 500, amount: 10 },
+    { slot: "step", phase: 6, sequence: 2, start: 102, finish: 108, area: 640, amount: 12 },
+  ] as const;
+  const newRows = [
+    { slot: "step", phase: 4, sequence: 1, start: 200, finish: 202, area: 500, amount: 10 },
+    { slot: "step", phase: 8, sequence: 3, start: 300, finish: 303, area: 480, amount: 8 },
+    { slot: "check", first: 1, last: 3, measured: 88, result: "accept" },
+    { slot: "close", last: 3, count: 3, amount: 30 },
+  ] as const;
+  await writeFile(path("old.bin"), wrap(501n, oldRows.map((row, i) => encode(batch, i % 2 ? 1 : 2, row as never))));
+  await writeFile(path("new.bin"), wrap(777n, newRows.map((row, i) => encode(batch, i % 2 ? 2 : 1, row as never))));
+  await writeFile(path("old.json"), JSON.stringify({ capsules: [{ label: "OldLine", file: "old.bin" }] }));
+  await writeFile(path("new.json"), JSON.stringify({ capsules: [{ label: "NewLine", file: "new.bin" }] }));
+  const record = JSON.parse((await run("takeover", path("old.json"), path("new.json"), String(batch), path("take.json"))).stdout);
+  assert.equal(record.decision, "accepted");
+  assert.deepEqual(record.inherited, [1, 2]);
+  assert.deepEqual(record.trial, [1]);
+  assert.deepEqual(record.continued, [3]);
+  const packed = JSON.parse((await run(
+    "takeover-pack", path("old.json"), path("new.json"), path("take.json"), "65536", path("bundle.json"),
+  )).stdout);
+  assert.ok(packed.bytes <= 65536);
+  assert.deepEqual(packed.devices.map((row: { label: string }) => row.label), ["OldLine", "NewLine"]);
+  const opened = JSON.parse((await run("takeover-open", path("bundle.json"))).stdout);
+  assert.equal(opened.ok, true);
+  assert.equal(opened.verified, true);
+  assert.deepEqual(opened.issuing, [1, 2, 3]);
+  assert.deepEqual(opened.devices.map((row: { serial: string }) => row.serial), ["501", "777"]);
+  await assert.rejects(run("takeover-open", path("new.json")), (error: Error & { stderr?: string; stdout?: string }) =>
+    /format/.test((error.stdout ?? "") + (error.stderr ?? "") + error.message));
+  // the local certificate can be rechecked against both physical capsules
+  const rechecked = JSON.parse((await run("takeover-check", path("old.json"), path("new.json"), path("take.json"))).stdout);
+  assert.equal(rechecked.signature, record.signature);
+});

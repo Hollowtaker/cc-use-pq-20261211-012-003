@@ -10,6 +10,9 @@ import { csvReport, operatingReport } from "./quality/report.js";
 import { parsePlan, plan } from "./dispatch/plan.js";
 import { openBundle, packTicket, type Bundle } from "./dispatch/compact.js";
 import { acknowledge, checkHandover, handover, type Acknowledgment, type Ticket } from "./dispatch/handover.js";
+import {
+  checkTakeover, issuingStages, openTakeover, packTakeover, takeover, type TakeoverBundle,
+} from "./dispatch/takeover.js";
 
 function batchNumber(raw: string): number {
   const result = Number(raw);
@@ -111,6 +114,57 @@ async function operational(args: string[]): Promise<boolean> {
     const result = acknowledge(await readJson(manifest) as Ticket, await readJson(first) as Acknowledgment);
     if (!result.complete) process.exitCode = 1;
     output(result);
+    return true;
+  }
+  if (action === "takeover") {
+    operands(args, 5);
+    const prior = await loadManifest(manifest);
+    const successor = await loadManifest(first);
+    if (prior.length !== 1 || successor.length !== 1) throw new Error("each manifest must name one device capsule");
+    const record = takeover(prior[0], successor[0], batchNumber(second));
+    await writeFile(third, JSON.stringify(record) + "\n", { flag: "wx" });
+    output({
+      batch: record.batch, decision: record.decision, resume: record.resume, stages: record.stages,
+      inherited: record.inherited.map(row => row.sequence), trial: record.trial.map(row => row.sequence),
+      continued: record.continued.map(row => row.sequence), issuing: issuingStages(record),
+      signature: record.signature,
+    });
+    return true;
+  }
+  if (action === "takeover-check") {
+    operands(args, 4);
+    const prior = await loadManifest(manifest);
+    const successor = await loadManifest(first);
+    const record = await readJson(second) as ReturnType<typeof takeover>;
+    if (prior.length !== 1 || successor.length !== 1) throw new Error("each manifest must name one device capsule");
+    const checked = checkTakeover(record, [...prior, ...successor]);
+    output({
+      batch: checked.batch, decision: checked.decision, signature: checked.signature,
+      inherited: checked.inherited.map(row => row.sequence), trial: checked.trial.map(row => row.sequence),
+      continued: checked.continued.map(row => row.sequence),
+    });
+    return true;
+  }
+  if (action === "takeover-pack") {
+    operands(args, 6);
+    const prior = await loadManifest(manifest);
+    const successor = await loadManifest(first);
+    const record = await readJson(second) as ReturnType<typeof takeover>;
+    if (prior.length !== 1 || successor.length !== 1) throw new Error("each manifest must name one device capsule");
+    const data = packTakeover(record, [...prior, ...successor], numeric(third));
+    await writeFile(fourth, JSON.stringify(data) + "\n", { flag: "wx" });
+    output({
+      digest: data.digest, basis: data.certificate.signature, bytes: Buffer.byteLength(JSON.stringify(data)),
+      devices: data.excerpts.map(excerpt => ({ label: excerpt.device.label, originals: excerpt.entries.length })),
+    });
+    return true;
+  }
+  if (action === "takeover-open") {
+    operands(args, 2);
+    const data = await readJson(manifest, 64 * 1024 + 1) as TakeoverBundle;
+    const checked = openTakeover(data);
+    if (!checked.ok) process.exitCode = 1;
+    output(checked);
     return true;
   }
   return false;
